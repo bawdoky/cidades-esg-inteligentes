@@ -1,0 +1,93 @@
+trigger:
+  branches:
+    include: [ main ]
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  imageRepository: 'cidades-esg-inteligentes'
+  containerRegistry: '$(dockerRegistryServiceConnection)' # Service connection name to Docker Hub or ACR
+  dockerfilePath: 'Dockerfile'
+  tag: '$(Build.BuildId)'
+
+stages:
+- stage: BuildAndTest
+  displayName: Build & Test
+  jobs:
+  - job: MavenBuild
+    steps:
+    - task: JavaToolInstaller@0
+      inputs:
+        versionSpec: '17'
+        jdkArchitectureOption: 'x64'
+        jdkSourceOption: 'PreInstalled'
+    - task: Maven@4
+      inputs:
+        mavenPomFile: 'pom.xml'
+        goals: 'clean package'
+        options: '-DskipTests=false'
+        publishJUnitResults: true
+        jdkVersionOption: '17'
+    - publish: $(System.DefaultWorkingDirectory)/target
+      artifact: drop
+
+- stage: DockerBuildPush
+  displayName: Build & Push Image
+  dependsOn: BuildAndTest
+  jobs:
+  - job: Docker
+    steps:
+    - task: Docker@2
+      inputs:
+        containerRegistry: '$(containerRegistry)'
+        repository: '$(imageRepository)'
+        command: 'buildAndPush'
+        Dockerfile: '$(dockerfilePath)'
+        tags: |
+          $(tag)
+          latest
+
+- stage: Deploy_Staging
+  displayName: Deploy to Staging
+  dependsOn: DockerBuildPush
+  jobs:
+  - deployment: Staging
+    environment: 'staging'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - task: SSH@0
+            inputs:
+              sshEndpoint: 'staging-ssh'   # configure in project settings
+              runOptions: 'inline'
+              inline: |
+                docker pull $(registryUrl)/$(imageRepository):$(tag) || docker pull $(registryUrl)/$(imageRepository):latest
+                cd ~/apps/cidades && docker compose down || true
+                cd ~/apps/cidades && echo "PROFILE=staging" > .env
+                cd ~/apps/cidades && docker compose up -d
+            env:
+              registryUrl: $(registryUrl)
+
+- stage: Deploy_Prod
+  displayName: Deploy to Production
+  dependsOn: Deploy_Staging
+  jobs:
+  - deployment: Production
+    environment: 'production'
+    strategy:
+      runOnce:
+        deploy:
+          steps:
+          - task: SSH@0
+            inputs:
+              sshEndpoint: 'prod-ssh'
+              runOptions: 'inline'
+              inline: |
+                docker pull $(registryUrl)/$(imageRepository):$(tag) || docker pull $(registryUrl)/$(imageRepository):latest
+                cd ~/apps/cidades && docker compose down || true
+                cd ~/apps/cidades && echo "PROFILE=prod" > .env
+                cd ~/apps/cidades && docker compose up -d --remove-orphans
+            env:
+              registryUrl: $(registryUrl)
